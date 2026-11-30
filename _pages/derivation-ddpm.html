@@ -1,0 +1,617 @@
+---
+layout: default
+permalink: /blog/derivations/ddpm/
+title: DDPM 公式推导
+description: 按 Ho, Jain &amp; Abbeel (2020) 的记号，逐步推导前向加噪、闭式边缘分布、后验、变分下界、ε 参数化与简化损失，以及与分数匹配的联系，配交互图。
+nav: false
+---
+
+<div class="tech-grid" aria-hidden="true"></div>
+
+<div class="tech-home tech-cv">
+  <header class="tech-cv-header">
+    <div class="tech-prompt"><span class="tech-prompt-user">guest@yingtai</span>:<span class="tech-prompt-path">~/blog/derivations</span>$ cat ddpm.md</div>
+    <h1 class="tech-name"><span class="tech-gradient-text">DDPM 公式推导</span></h1>
+    <p class="tech-role">Denoising Diffusion Probabilistic Models · Ho, Jain &amp; Abbeel, NeurIPS 2020</p>
+    <a class="kv-back" href="{{ '/blog/' | relative_url }}"><i class="ti ti-arrow-left" aria-hidden="true"></i> Blog</a>
+  </header>
+
+<article class="dv-article">
+
+<!-- Macros used throughout the page -->
+<div style="display:none">
+\(
+\newcommand{\bx}{\mathbf{x}}
+\newcommand{\bmu}{\boldsymbol{\mu}}
+\newcommand{\beps}{\boldsymbol{\epsilon}}
+\newcommand{\bz}{\mathbf{z}}
+\newcommand{\I}{\mathbf{I}}
+\newcommand{\N}{\mathcal{N}}
+\newcommand{\E}{\mathbb{E}}
+\newcommand{\KL}{D_{\mathrm{KL}}}
+\newcommand{\ab}{\bar\alpha}
+\newcommand{\SNR}{\mathrm{SNR}}
+\)
+</div>
+
+<p class="dv-lead">
+DDPM 的主线可以压成一句话：<b>前向过程</b>是一条固定的高斯马尔可夫链，把数据一点点加噪成纯噪声；<b>反向过程</b>用神经网络学习每一步的高斯去噪转移；训练目标是负对数似然的<b>变分上界</b>，化简以后就是“预测加进去的噪声”的均方误差。下面按这条主线把每一步推导写全。
+</p>
+
+<nav class="dv-toc tech-card">
+  <strong>// 目录</strong>
+  <ol>
+    <li><a href="#notation">总览与符号</a></li>
+    <li><a href="#forward">前向加噪过程</a></li>
+    <li><a href="#marginal">闭式边缘 \(q(\bx_t\mid\bx_0)\)</a></li>
+    <li><a href="#schedule">噪声调度可视化</a></li>
+    <li><a href="#posterior">反向过程与后验</a></li>
+    <li><a href="#elbo">变分下界的分解</a></li>
+    <li><a href="#kl">高斯 KL 与 \(L_{t-1}\)</a></li>
+    <li><a href="#eps">ε 参数化与简化损失</a></li>
+    <li><a href="#decoder">\(L_0\)：离散解码器</a></li>
+    <li><a href="#score">与分数匹配 / Langevin 的联系</a></li>
+    <li><a href="#algo">训练与采样算法</a></li>
+    <li><a href="#cheatsheet">速查表</a></li>
+  </ol>
+</nav>
+
+<!-- ===================================================================== -->
+<h2 id="notation"><span class="dv-num">01</span>总览与符号</h2>
+
+<figure class="dv-fig tech-card">
+  <div class="dv-chain">
+    <div class="dv-node"><canvas data-ddpm-thumb="0" width="72" height="72"></canvas>\(\bx_0\)</div>
+    <div class="dv-link"><span class="dv-fwd">\(q\) →</span><span class="dv-bwd">← \(p_\theta\)</span></div>
+    <div class="dv-node"><canvas data-ddpm-thumb="299" width="72" height="72"></canvas>\(\bx_{t-1}\)</div>
+    <div class="dv-link"><span class="dv-fwd">\(q(\bx_t\mid\bx_{t-1})\) →</span><span class="dv-bwd">← \(p_\theta(\bx_{t-1}\mid\bx_t)\)</span></div>
+    <div class="dv-node"><canvas data-ddpm-thumb="300" width="72" height="72"></canvas>\(\bx_t\)</div>
+    <div class="dv-link"><span class="dv-fwd">\(q\) →</span><span class="dv-bwd">← \(p_\theta\)</span></div>
+    <div class="dv-node"><canvas data-ddpm-thumb="1000" width="72" height="72"></canvas>\(\bx_T\)</div>
+  </div>
+  <figcaption><span class="dv-fig-tag">图 1</span> 扩散模型的有向图（对应原论文 Figure 2）。上方灰色箭头是固定的前向加噪 \(q\)，下方彩色箭头是要学习的反向去噪 \(p_\theta\)。缩略图是同一张 32×32 小图在线性调度下 \(t=0,299,300,1000\) 时的 \(\bx_t\)，中间省略号代表的步骤都一样。</figcaption>
+</figure>
+
+<div class="dv-table-wrap">
+<table class="dv-table">
+  <tr><th>符号</th><th>含义</th></tr>
+  <tr><td>\(\bx_0\sim q(\bx_0)\)</td><td>数据样本，维度 \(d\)；图像先线性缩放到 \([-1,1]\)</td></tr>
+  <tr><td>\(\bx_1,\dots,\bx_T\)</td><td>与 \(\bx_0\) 同维的潜变量</td></tr>
+  <tr><td>\(\beta_t\in(0,1)\)</td><td>第 \(t\) 步加入的噪声方差（噪声调度，固定不学）</td></tr>
+  <tr><td>\(\alpha_t = 1-\beta_t,\ \ \ab_t=\prod_{s=1}^{t}\alpha_s\)</td><td>约定 \(\ab_0=1\)；\(\ab_t\) 随 \(t\) 单调递减</td></tr>
+  <tr><td>\(\beps\sim\N(\mathbf 0,\I)\)</td><td>标准高斯噪声</td></tr>
+  <tr><td>\(\SNR(t)=\ab_t/(1-\ab_t)\)</td><td>\(\bx_t\) 中信号与噪声的方差比</td></tr>
+  <tr><td>论文设置</td><td>\(T=1000\)，\(\beta_t\) 从 \(10^{-4}\) 线性增长到 \(0.02\)</td></tr>
+</table>
+</div>
+
+<!-- ===================================================================== -->
+<h2 id="forward"><span class="dv-num">02</span>前向加噪过程</h2>
+
+<div class="dv-box dv-def">
+  <span class="dv-box-title">定义 · 前向过程（扩散过程）</span>
+  \begin{equation}\label{eq:fwd}
+  q(\bx_{1:T}\mid\bx_0)=\prod_{t=1}^{T} q(\bx_t\mid\bx_{t-1}),\qquad
+  q(\bx_t\mid\bx_{t-1})=\N\!\left(\bx_t;\ \sqrt{1-\beta_t}\,\bx_{t-1},\ \beta_t\I\right).
+  \end{equation}
+</div>
+
+<p>用重参数化写成采样形式，每一步就是“先缩一点，再加一点噪声”：</p>
+\begin{equation}\label{eq:fwd-step}
+\bx_t=\sqrt{\alpha_t}\,\bx_{t-1}+\sqrt{1-\alpha_t}\,\beps_{t-1},\qquad \beps_{t-1}\sim\N(\mathbf 0,\I).
+\end{equation}
+
+<div class="dv-box dv-note">
+  <span class="dv-box-title">为什么均值要乘 \(\sqrt{1-\beta_t}\)</span>
+  这是“方差保持”（variance preserving）的设计。若 \(\mathrm{Var}(\bx_{t-1})=\I\)，则
+  \(\mathrm{Var}(\bx_t)=\alpha_t\I+(1-\alpha_t)\I=\I\)。数据缩放到 \([-1,1]\) 后方差量级为 1，所以整条链上 \(\bx_t\) 的尺度都不会爆炸或消失，最后平稳地收敛到 \(\N(\mathbf 0,\I)\)。前向过程没有任何可学参数（论文把 \(\beta_t\) 当常数）。
+</div>
+
+<!-- ===================================================================== -->
+<h2 id="marginal"><span class="dv-num">03</span>闭式边缘 \(q(\bx_t\mid\bx_0)\)</h2>
+
+<p>前向过程最重要的性质：任意 \(t\) 的 \(\bx_t\) 都可以从 \(\bx_0\) 一步采出来，不需要真的跑 \(t\) 步。</p>
+
+<div class="dv-box">
+  <span class="dv-box-title">结论</span>
+  \begin{equation}\label{eq:marginal}
+  q(\bx_t\mid\bx_0)=\N\!\left(\bx_t;\ \sqrt{\ab_t}\,\bx_0,\ (1-\ab_t)\I\right)
+  \quad\Longleftrightarrow\quad
+  \bx_t=\sqrt{\ab_t}\,\bx_0+\sqrt{1-\ab_t}\,\beps,\ \ \beps\sim\N(\mathbf 0,\I).
+  \end{equation}
+</div>
+
+<details class="dv-proof" open>
+  <summary>推导：重参数化 + 独立高斯之和</summary>
+  <p>先展开两步看规律。由 \eqref{eq:fwd-step}：</p>
+  \[
+  \begin{aligned}
+  \bx_t &= \sqrt{\alpha_t}\,\bx_{t-1}+\sqrt{1-\alpha_t}\,\beps_{t-1}\\
+  &= \sqrt{\alpha_t}\left(\sqrt{\alpha_{t-1}}\,\bx_{t-2}+\sqrt{1-\alpha_{t-1}}\,\beps_{t-2}\right)+\sqrt{1-\alpha_t}\,\beps_{t-1}\\
+  &= \sqrt{\alpha_t\alpha_{t-1}}\,\bx_{t-2}+\underbrace{\sqrt{\alpha_t(1-\alpha_{t-1})}\,\beps_{t-2}+\sqrt{1-\alpha_t}\,\beps_{t-1}}_{\text{两个独立的零均值高斯}}.
+  \end{aligned}
+  \]
+  <p>独立高斯之和仍是高斯，方差相加：</p>
+  \[
+  \alpha_t(1-\alpha_{t-1})+(1-\alpha_t)=1-\alpha_t\alpha_{t-1},
+  \]
+  <p>所以 \(\bx_t=\sqrt{\alpha_t\alpha_{t-1}}\,\bx_{t-2}+\sqrt{1-\alpha_t\alpha_{t-1}}\,\bar\beps\)。一般情形用归纳法：设 \(\bx_{t-1}=\sqrt{\ab_{t-1}}\,\bx_0+\sqrt{1-\ab_{t-1}}\,\bar\beps\)，代入 \eqref{eq:fwd-step}，</p>
+  \[
+  \bx_t=\sqrt{\alpha_t\ab_{t-1}}\,\bx_0+\sqrt{\alpha_t(1-\ab_{t-1})}\,\bar\beps+\sqrt{1-\alpha_t}\,\beps_{t-1},
+  \]
+  <p>噪声部分方差为 \(\alpha_t(1-\ab_{t-1})+1-\alpha_t=1-\alpha_t\ab_{t-1}=1-\ab_t\)，均值系数为 \(\sqrt{\alpha_t\ab_{t-1}}=\sqrt{\ab_t}\)，即得 \eqref{eq:marginal}。</p>
+  <p class="dv-qed">∎</p>
+</details>
+
+<p>两个直接后果：</p>
+<ol>
+  <li><b>训练可以随机抽 \(t\)</b>：每次只要采 \(\bx_0\)、\(t\)、\(\beps\)，用 \eqref{eq:marginal} 一步得到 \(\bx_t\)，损失里每一项可以独立地做随机梯度。</li>
+  <li><b>先验对得上</b>：线性调度下 \(\ab_{1000}\approx 4.0\times10^{-5}\)，于是 \(q(\bx_T\mid\bx_0)\approx\N(\mathbf 0,\I)\)，与 \(\bx_0\) 几乎无关，因此反向过程可以从 \(p(\bx_T)=\N(\mathbf 0,\I)\) 出发。</li>
+</ol>
+
+<!-- ===================================================================== -->
+<h2 id="schedule"><span class="dv-num">04</span>噪声调度可视化</h2>
+
+<p>\eqref{eq:marginal} 说明 \(\bx_t\) 只通过 \(\ab_t\) 依赖调度：信号系数 \(\sqrt{\ab_t}\)，噪声系数 \(\sqrt{1-\ab_t}\)，信噪比 \(\SNR(t)=\ab_t/(1-\ab_t)\) 随 \(t\) 单调下降。拖动滑块对比 DDPM 的线性调度和后来常用的余弦调度。</p>
+
+<figure class="dv-fig tech-card">
+  <div class="dv-controls">
+    <label>t <input type="range" id="ddpm-schedule-t" min="1" max="1000" step="1" value="300"> <output id="ddpm-schedule-tval">300</output></label>
+  </div>
+  <canvas id="ddpm-schedule-canvas" height="210"></canvas>
+  <div class="dv-thumbs">
+    <figure><canvas id="ddpm-schedule-img-lin" width="96" height="96"></canvas><div>线性</div></figure>
+    <figure><canvas id="ddpm-schedule-img-cos" width="96" height="96"></canvas><div>余弦</div></figure>
+    <div class="dv-readout" style="flex:1">
+      <div>线性 β_t = <span id="ddpm-lin-beta">–</span></div>
+      <div>余弦 β_t = <span id="ddpm-cos-beta">–</span></div>
+      <div>线性 ᾱ_t = <span id="ddpm-lin-abar">–</span></div>
+      <div>余弦 ᾱ_t = <span id="ddpm-cos-abar">–</span></div>
+      <div>线性 log SNR = <span id="ddpm-lin-snr">–</span></div>
+      <div>余弦 log SNR = <span id="ddpm-cos-snr">–</span></div>
+    </div>
+  </div>
+  <figcaption><span class="dv-fig-tag">图 2</span> <b>实线</b>：DDPM 线性调度 \(\beta_t\in[10^{-4},0.02]\)；<b>虚线</b>：余弦调度（Nichol &amp; Dhariwal 2021，\(s=0.008\)，不在原论文中，仅作对比）。第二格粗线是 \(\sqrt{\ab_t}\)，细线是 \(\sqrt{1-\ab_t}\)。第四格是第 07 节推出的变分下界权重 \(\lambda_t\)（取 \(\sigma_t^2=\beta_t\)），已归一化使 \(L_\text{simple}\) 的权重恒为 1（绿色点线）。线性调度在 \(t\approx 670\) 时 \(\ab_t\) 就已低于 0.01，后面三分之一的步骤图像几乎全是噪声；余弦调度让信息衰减得更均匀。</figcaption>
+</figure>
+
+<!-- ===================================================================== -->
+<h2 id="posterior"><span class="dv-num">05</span>反向过程与后验 \(q(\bx_{t-1}\mid\bx_t,\bx_0)\)</h2>
+
+<h3>反向模型</h3>
+<p>生成时要沿着链倒着走：从 \(\bx_T\sim\N(\mathbf 0,\I)\) 出发，依次采样 \(\bx_{t-1}\sim q(\bx_{t-1}\mid\bx_t)\)。当 \(\beta_t\) 足够小时，真实的反向转移 \(q(\bx_{t-1}\mid\bx_t)\) 也近似是高斯（Feller 1949；Sohl-Dickstein et al. 2015）。但它需要对整个数据分布积分：</p>
+\[
+q(\bx_{t-1}\mid\bx_t)=\int q(\bx_{t-1}\mid\bx_t,\bx_0)\,q(\bx_0\mid\bx_t)\,d\bx_0,
+\]
+<p>其中 \(q(\bx_0\mid\bx_t)\) 不可解，所以用神经网络去近似：</p>
+
+<div class="dv-box dv-def">
+  <span class="dv-box-title">定义 · 反向过程</span>
+  \begin{equation}\label{eq:reverse}
+  p_\theta(\bx_{0:T})=p(\bx_T)\prod_{t=1}^{T}p_\theta(\bx_{t-1}\mid\bx_t),\qquad
+  p_\theta(\bx_{t-1}\mid\bx_t)=\N\!\left(\bx_{t-1};\ \bmu_\theta(\bx_t,t),\ \Sigma_\theta(\bx_t,t)\right),
+  \end{equation}
+  其中 \(p(\bx_T)=\N(\mathbf 0,\I)\)。DDPM 把方差固定为 \(\Sigma_\theta(\bx_t,t)=\sigma_t^2\I\)，只学均值。
+</div>
+
+<h3>以 \(\bx_0\) 为条件的后验是可解的</h3>
+<p>虽然 \(q(\bx_{t-1}\mid\bx_t)\) 不可解，但多给一个 \(\bx_0\) 就完全可解，而且是高斯。这是整篇推导的关键工具。</p>
+
+<div class="dv-box">
+  <span class="dv-box-title">结论 · 前向过程的后验</span>
+  \begin{equation}\label{eq:posterior}
+  q(\bx_{t-1}\mid\bx_t,\bx_0)=\N\!\left(\bx_{t-1};\ \tilde\bmu_t(\bx_t,\bx_0),\ \tilde\beta_t\I\right),
+  \end{equation}
+  \begin{equation}\label{eq:post-mean}
+  \tilde\bmu_t(\bx_t,\bx_0)=\frac{\sqrt{\ab_{t-1}}\,\beta_t}{1-\ab_t}\,\bx_0+\frac{\sqrt{\alpha_t}\,(1-\ab_{t-1})}{1-\ab_t}\,\bx_t,
+  \qquad
+  \tilde\beta_t=\frac{1-\ab_{t-1}}{1-\ab_t}\,\beta_t.
+  \end{equation}
+</div>
+
+<details class="dv-proof" open>
+  <summary>推导：贝叶斯公式 + 配方</summary>
+  <p><b>第 1 步，贝叶斯公式。</b>由马尔可夫性 \(q(\bx_t\mid\bx_{t-1},\bx_0)=q(\bx_t\mid\bx_{t-1})\)：</p>
+  \[
+  q(\bx_{t-1}\mid\bx_t,\bx_0)=\frac{q(\bx_t\mid\bx_{t-1})\;q(\bx_{t-1}\mid\bx_0)}{q(\bx_t\mid\bx_0)}.
+  \]
+  <p>右边三项都是已知高斯：分子分别是 \eqref{eq:fwd} 和 \eqref{eq:marginal}（取 \(t-1\)），分母与 \(\bx_{t-1}\) 无关。</p>
+
+  <p><b>第 2 步，写成指数里的二次型。</b>各维独立，按标量写，记 \(x=x_{t-1}\)：</p>
+  \[
+  \begin{aligned}
+  q(x\mid x_t,x_0)
+  &\propto \exp\!\left(-\frac12\left[\frac{(x_t-\sqrt{\alpha_t}\,x)^2}{\beta_t}+\frac{(x-\sqrt{\ab_{t-1}}\,x_0)^2}{1-\ab_{t-1}}\right]\right)\\
+  &= \exp\!\left(-\frac12\left[\underbrace{\left(\frac{\alpha_t}{\beta_t}+\frac{1}{1-\ab_{t-1}}\right)}_{a}x^2
+  -2\underbrace{\left(\frac{\sqrt{\alpha_t}}{\beta_t}x_t+\frac{\sqrt{\ab_{t-1}}}{1-\ab_{t-1}}x_0\right)}_{b}x+C(x_t,x_0)\right]\right).
+  \end{aligned}
+  \]
+
+  <p><b>第 3 步，配方。</b>\(\exp\!\left(-\tfrac12(ax^2-2bx)\right)\propto\exp\!\left(-\tfrac{a}{2}\left(x-\tfrac{b}{a}\right)^2\right)\)，所以后验是 \(\N(b/a,\,1/a)\)。先化简精度 \(a\)，用到 \(\alpha_t(1-\ab_{t-1})+\beta_t=\alpha_t-\ab_t+1-\alpha_t=1-\ab_t\)：</p>
+  \[
+  a=\frac{\alpha_t(1-\ab_{t-1})+\beta_t}{\beta_t(1-\ab_{t-1})}=\frac{1-\ab_t}{\beta_t(1-\ab_{t-1})}
+  \quad\Longrightarrow\quad
+  \tilde\beta_t=\frac1a=\frac{1-\ab_{t-1}}{1-\ab_t}\,\beta_t.
+  \]
+  <p>再求均值：</p>
+  \[
+  \tilde\mu_t=\frac ba=\tilde\beta_t\left(\frac{\sqrt{\alpha_t}}{\beta_t}x_t+\frac{\sqrt{\ab_{t-1}}}{1-\ab_{t-1}}x_0\right)
+  =\frac{\sqrt{\alpha_t}(1-\ab_{t-1})}{1-\ab_t}\,x_t+\frac{\sqrt{\ab_{t-1}}\,\beta_t}{1-\ab_t}\,x_0.
+  \]
+  <p class="dv-qed">∎</p>
+</details>
+
+<div class="dv-box dv-note">
+  <span class="dv-box-title">直观理解：两个估计的精度加权</span>
+  把指数里两项分别看成关于 \(\bx_{t-1}\) 的高斯“证据”：
+  <ul>
+    <li>来自 \(\bx_t\)：由 \(\bx_t=\sqrt{\alpha_t}\bx_{t-1}+\sqrt{\beta_t}\beps\) 反解，\(\bx_{t-1}\approx\bx_t/\sqrt{\alpha_t}\)，方差 \(\beta_t/\alpha_t\)；</li>
+    <li>来自 \(\bx_0\)：\(\bx_{t-1}\approx\sqrt{\ab_{t-1}}\bx_0\)，方差 \(1-\ab_{t-1}\)。</li>
+  </ul>
+  高斯相乘时<b>精度相加、均值按精度加权</b>：\(1/\tilde\beta_t=\alpha_t/\beta_t+1/(1-\ab_{t-1})\)。由此立刻看出 \(\tilde\beta_t\le\beta_t/\alpha_t\)，并且 \(\tilde\beta_1=0\)（已知 \(\bx_0\) 时 \(\bx_{t-1}=\bx_0\) 是确定的）。实际上 \(\tilde\beta_t\le\beta_t\) 也成立，因为 \(1-\ab_{t-1}\le1-\ab_t\)。
+</div>
+
+<figure class="dv-fig tech-card">
+  <div class="dv-controls">
+    <label>调度
+      <select id="ddpm-post-sched">
+        <option value="paper">T=1000 线性（论文）</option>
+        <option value="coarse">T=20 线性 β∈[0.02,0.4]（放大示意）</option>
+      </select>
+    </label>
+    <label>t <input type="range" id="ddpm-post-t" min="2" max="1000" step="1" value="500"> <output id="ddpm-post-tval">500</output></label>
+    <label>x₀ <input type="range" id="ddpm-post-x0" min="-2" max="2" step="0.05" value="1.2"> <output id="ddpm-post-x0val">1.20</output></label>
+    <label>x_t <input type="range" id="ddpm-post-xt" min="-3" max="3" step="0.05" value="-0.5"> <output id="ddpm-post-xtval">-0.50</output></label>
+  </div>
+  <canvas id="ddpm-post-canvas" height="230"></canvas>
+  <div class="dv-readout">
+    <div>β_t = <span id="ddpm-post-beta">–</span></div>
+    <div>β̃_t = <span id="ddpm-post-btilde">–</span></div>
+    <div>x₀ 系数 = <span id="ddpm-post-cx0">–</span></div>
+    <div>x_t 系数 = <span id="ddpm-post-cxt">–</span></div>
+    <div>μ̃_t = <span id="ddpm-post-mu">–</span></div>
+    <div>x_t 证据的精度占比 = <span id="ddpm-post-wlik">–</span></div>
+  </div>
+  <figcaption><span class="dv-fig-tag">图 3</span> 一维情形下 \eqref{eq:post-mean} 的“配方”过程。绿色虚线和紫色点线是上面两条证据（各自缩放到峰值为 1，只看形状），实线是它们相乘后的后验。论文的 \(T=1000\) 调度下每步 \(\beta_t\le0.02\)，来自 \(\bx_t\) 的证据非常尖，后验几乎就是它，这正是“每步只去一点点噪声”的含义；切到 \(T=20\) 的粗调度能更清楚地看到两条证据被精度加权合成。</figcaption>
+</figure>
+
+<div class="dv-box dv-note">
+  <span class="dv-box-title">\(\sigma_t^2\) 的两种选择</span>
+  论文试了 \(\sigma_t^2=\beta_t\) 和 \(\sigma_t^2=\tilde\beta_t\)，效果相近。前者对应 \(\bx_0\sim\N(\mathbf 0,\I)\) 时的最优反向方差，后者对应 \(\bx_0\) 是单点时的最优值，两者是反向过程熵的上下界。
+</div>
+
+<!-- ===================================================================== -->
+<h2 id="elbo"><span class="dv-num">06</span>变分下界的分解</h2>
+
+<p>训练目标是最大化对数似然 \(\log p_\theta(\bx_0)\)。把前向过程当作变分分布，用 Jensen 不等式：</p>
+\begin{equation}\label{eq:jensen}
+\log p_\theta(\bx_0)=\log\int p_\theta(\bx_{0:T})\,d\bx_{1:T}
+=\log\E_{q(\bx_{1:T}\mid\bx_0)}\!\left[\frac{p_\theta(\bx_{0:T})}{q(\bx_{1:T}\mid\bx_0)}\right]
+\ge\E_{q(\bx_{1:T}\mid\bx_0)}\!\left[\log\frac{p_\theta(\bx_{0:T})}{q(\bx_{1:T}\mid\bx_0)}\right].
+\end{equation}
+
+<p>于是负对数似然有上界 \(L\)。代入 \eqref{eq:fwd} 和 \eqref{eq:reverse} 的连乘形式：</p>
+\begin{equation}\label{eq:L-raw}
+\E\left[-\log p_\theta(\bx_0)\right]\le
+L:=\E_q\!\left[-\log p(\bx_T)-\sum_{t=1}^{T}\log\frac{p_\theta(\bx_{t-1}\mid\bx_t)}{q(\bx_t\mid\bx_{t-1})}\right].
+\end{equation}
+
+<p>这个形式直接用蒙特卡洛估计方差很大：每一项的分子分母方向相反（一个是 \(t\to t-1\)，一个是 \(t-1\to t\)），都要采样。关键技巧是把分母“翻转”成后验 \eqref{eq:posterior}，让每一项变成两个同方向分布之间的 KL。</p>
+
+<details class="dv-proof" open>
+  <summary>推导：翻转分母 + 望远镜求和</summary>
+  <p><b>第 1 步，翻转。</b>对 \(t\ge2\)，由马尔可夫性和贝叶斯公式：</p>
+  \[
+  q(\bx_t\mid\bx_{t-1})=q(\bx_t\mid\bx_{t-1},\bx_0)=\frac{q(\bx_{t-1}\mid\bx_t,\bx_0)\;q(\bx_t\mid\bx_0)}{q(\bx_{t-1}\mid\bx_0)}.
+  \]
+  <p>把 \(t=1\) 单独拿出来，代入 \eqref{eq:L-raw}：</p>
+  \[
+  L=\E_q\!\left[-\log p(\bx_T)
+  -\sum_{t=2}^{T}\log\frac{p_\theta(\bx_{t-1}\mid\bx_t)}{q(\bx_{t-1}\mid\bx_t,\bx_0)}
+  -\sum_{t=2}^{T}\log\frac{q(\bx_{t-1}\mid\bx_0)}{q(\bx_t\mid\bx_0)}
+  -\log\frac{p_\theta(\bx_0\mid\bx_1)}{q(\bx_1\mid\bx_0)}\right].
+  \]
+  <p><b>第 2 步，望远镜求和。</b>第三项相邻抵消：</p>
+  \[
+  \sum_{t=2}^{T}\log\frac{q(\bx_{t-1}\mid\bx_0)}{q(\bx_t\mid\bx_0)}=\log q(\bx_1\mid\bx_0)-\log q(\bx_T\mid\bx_0).
+  \]
+  <p>它的 \(\log q(\bx_1\mid\bx_0)\) 正好和最后一项分母里的 \(\log q(\bx_1\mid\bx_0)\) 抵消，剩下 \(+\log q(\bx_T\mid\bx_0)\) 与 \(-\log p(\bx_T)\) 合并：</p>
+  \[
+  L=\E_q\!\left[\log\frac{q(\bx_T\mid\bx_0)}{p(\bx_T)}
+  +\sum_{t=2}^{T}\log\frac{q(\bx_{t-1}\mid\bx_t,\bx_0)}{p_\theta(\bx_{t-1}\mid\bx_t)}
+  -\log p_\theta(\bx_0\mid\bx_1)\right].
+  \]
+  <p><b>第 3 步，期望变成 KL。</b>对 \(t\ge2\) 的那一项，联合分布可拆成 \(q(\bx_{t-1},\bx_t\mid\bx_0)=q(\bx_t\mid\bx_0)\,q(\bx_{t-1}\mid\bx_t,\bx_0)\)，所以</p>
+  \[
+  \E_{q}\!\left[\log\frac{q(\bx_{t-1}\mid\bx_t,\bx_0)}{p_\theta(\bx_{t-1}\mid\bx_t)}\right]
+  =\E_{q(\bx_t\mid\bx_0)}\Big[\KL\big(q(\bx_{t-1}\mid\bx_t,\bx_0)\,\big\|\,p_\theta(\bx_{t-1}\mid\bx_t)\big)\Big].
+  \]
+  <p>\(\bx_T\) 那一项同理。</p>
+  <p class="dv-qed">∎</p>
+</details>
+
+<div class="dv-box">
+  <span class="dv-box-title">结论 · 变分界的分解（论文式 (5)）</span>
+  \begin{equation}\label{eq:elbo}
+  L=\E_q\Big[\underbrace{\KL\big(q(\bx_T\mid\bx_0)\,\|\,p(\bx_T)\big)}_{L_T}
+  +\sum_{t=2}^{T}\underbrace{\KL\big(q(\bx_{t-1}\mid\bx_t,\bx_0)\,\|\,p_\theta(\bx_{t-1}\mid\bx_t)\big)}_{L_{t-1}}
+  \;\underbrace{-\log p_\theta(\bx_0\mid\bx_1)}_{L_0}\Big].
+  \end{equation}
+</div>
+
+<ul>
+  <li>\(L_T\)：没有可学参数（\(\beta_t\) 固定、\(p(\bx_T)\) 固定），训练时是常数，且 \(\ab_T\approx0\) 时接近 0。</li>
+  <li>\(L_{t-1}\)：每一步“学到的反向转移”与“真实后验”的 KL。两边都是高斯，有闭式解，不需要再对 \(\bx_{t-1}\) 采样（Rao-Blackwell 化，方差更小）。</li>
+  <li>\(L_0\)：重建项，见第 09 节。</li>
+</ul>
+
+<!-- ===================================================================== -->
+<h2 id="kl"><span class="dv-num">07</span>高斯 KL 与 \(L_{t-1}\)</h2>
+
+<div class="dv-box">
+  <span class="dv-box-title">引理 · 两个高斯的 KL</span>
+  \begin{equation}\label{eq:kl}
+  \KL\big(\N(\bmu_1,\Sigma_1)\,\|\,\N(\bmu_2,\Sigma_2)\big)=\frac12\left[\operatorname{tr}\!\left(\Sigma_2^{-1}\Sigma_1\right)+(\bmu_2-\bmu_1)^\top\Sigma_2^{-1}(\bmu_2-\bmu_1)-d+\log\frac{\det\Sigma_2}{\det\Sigma_1}\right].
+  \end{equation}
+</div>
+
+<details class="dv-proof">
+  <summary>推导（点开）</summary>
+  <p>记 \(p_i=\N(\bmu_i,\Sigma_i)\)，\(\bx\sim p_1\)：</p>
+  \[
+  \KL(p_1\|p_2)=\E_{p_1}[\log p_1-\log p_2]
+  =\frac12\log\frac{\det\Sigma_2}{\det\Sigma_1}
+  +\frac12\E_{p_1}\!\left[(\bx-\bmu_2)^\top\Sigma_2^{-1}(\bx-\bmu_2)-(\bx-\bmu_1)^\top\Sigma_1^{-1}(\bx-\bmu_1)\right].
+  \]
+  <p>用 \(\E[\bx^\top A\bx]=\operatorname{tr}(A\Sigma)+\bmu^\top A\bmu\)（对中心化后的变量）：</p>
+  \[
+  \E_{p_1}\!\left[(\bx-\bmu_1)^\top\Sigma_1^{-1}(\bx-\bmu_1)\right]=\operatorname{tr}(\I)=d,\qquad
+  \E_{p_1}\!\left[(\bx-\bmu_2)^\top\Sigma_2^{-1}(\bx-\bmu_2)\right]=\operatorname{tr}(\Sigma_2^{-1}\Sigma_1)+(\bmu_1-\bmu_2)^\top\Sigma_2^{-1}(\bmu_1-\bmu_2).
+  \]
+  <p>代回即得 \eqref{eq:kl}。</p>
+  <p class="dv-qed">∎</p>
+</details>
+
+<p>现在 \(\Sigma_1=\tilde\beta_t\I\)（后验），\(\Sigma_2=\sigma_t^2\I\)（模型，固定）。KL 中只有均值项和 \(\theta\) 有关：</p>
+\begin{equation}\label{eq:Lt-mu}
+L_{t-1}=\E_q\!\left[\frac{1}{2\sigma_t^2}\left\|\tilde\bmu_t(\bx_t,\bx_0)-\bmu_\theta(\bx_t,t)\right\|^2\right]+C,
+\qquad C=\frac d2\left(\frac{\tilde\beta_t}{\sigma_t^2}-1+\log\frac{\sigma_t^2}{\tilde\beta_t}\right).
+\end{equation}
+
+<p>所以最直接的做法是让网络 \(\bmu_\theta\) 去回归后验均值 \(\tilde\bmu_t\)。论文发现换一种参数化效果更好。</p>
+
+<!-- ===================================================================== -->
+<h2 id="eps"><span class="dv-num">08</span>ε 参数化与简化损失</h2>
+
+<h3>把 \(\tilde\bmu_t\) 改写成噪声的函数</h3>
+<p>由 \eqref{eq:marginal}，\(\bx_0=\dfrac{1}{\sqrt{\ab_t}}\left(\bx_t-\sqrt{1-\ab_t}\,\beps\right)\)。代入 \eqref{eq:post-mean}：</p>
+
+<details class="dv-proof" open>
+  <summary>推导：两个系数的化简</summary>
+  \[
+  \tilde\bmu_t=\frac{\sqrt{\ab_{t-1}}\,\beta_t}{1-\ab_t}\cdot\frac{\bx_t-\sqrt{1-\ab_t}\,\beps}{\sqrt{\ab_t}}+\frac{\sqrt{\alpha_t}(1-\ab_{t-1})}{1-\ab_t}\,\bx_t.
+  \]
+  <p>利用 \(\sqrt{\ab_{t-1}}/\sqrt{\ab_t}=1/\sqrt{\alpha_t}\)。\(\bx_t\) 的系数：</p>
+  \[
+  \frac{\beta_t}{(1-\ab_t)\sqrt{\alpha_t}}+\frac{\sqrt{\alpha_t}(1-\ab_{t-1})}{1-\ab_t}
+  =\frac{\beta_t+\alpha_t(1-\ab_{t-1})}{(1-\ab_t)\sqrt{\alpha_t}}
+  =\frac{1-\ab_t}{(1-\ab_t)\sqrt{\alpha_t}}=\frac{1}{\sqrt{\alpha_t}}.
+  \]
+  <p>\(\beps\) 的系数：</p>
+  \[
+  -\frac{\beta_t\sqrt{1-\ab_t}}{(1-\ab_t)\sqrt{\alpha_t}}=-\frac{1}{\sqrt{\alpha_t}}\cdot\frac{\beta_t}{\sqrt{1-\ab_t}}.
+  \]
+  <p class="dv-qed">∎</p>
+</details>
+
+<div class="dv-box">
+  <span class="dv-box-title">结论</span>
+  \begin{equation}\label{eq:mu-eps}
+  \tilde\bmu_t(\bx_t,\bx_0)=\frac{1}{\sqrt{\alpha_t}}\left(\bx_t-\frac{\beta_t}{\sqrt{1-\ab_t}}\,\beps\right),\qquad \bx_t=\sqrt{\ab_t}\,\bx_0+\sqrt{1-\ab_t}\,\beps.
+  \end{equation}
+</div>
+
+<h3>让网络预测噪声</h3>
+<p>\(\bx_t\) 本来就是网络输入，\eqref{eq:mu-eps} 里唯一未知的是 \(\beps\)。于是用同样的函数形式参数化均值：</p>
+\begin{equation}\label{eq:mu-theta}
+\bmu_\theta(\bx_t,t)=\frac{1}{\sqrt{\alpha_t}}\left(\bx_t-\frac{\beta_t}{\sqrt{1-\ab_t}}\,\beps_\theta(\bx_t,t)\right).
+\end{equation}
+<p>两式相减，\(\bx_t\) 消掉：\(\tilde\bmu_t-\bmu_\theta=\dfrac{\beta_t}{\sqrt{\alpha_t}\sqrt{1-\ab_t}}\left(\beps_\theta-\beps\right)\)。代入 \eqref{eq:Lt-mu}：</p>
+\begin{equation}\label{eq:Lt-eps}
+L_{t-1}-C=\E_{\bx_0,\beps}\!\left[\underbrace{\frac{\beta_t^2}{2\sigma_t^2\,\alpha_t\,(1-\ab_t)}}_{\lambda_t}\left\|\beps-\beps_\theta\!\left(\sqrt{\ab_t}\,\bx_0+\sqrt{1-\ab_t}\,\beps,\ t\right)\right\|^2\right].
+\end{equation}
+
+<p>采样一步 \eqref{eq:mu-theta} 也有了直观含义：从 \(\bx_t\) 中减去网络估计的噪声，再除以 \(\sqrt{\alpha_t}\) 把尺度放回去。同时可以随时读出对 \(\bx_0\) 的估计 \(\hat\bx_0=\left(\bx_t-\sqrt{1-\ab_t}\,\beps_\theta\right)/\sqrt{\ab_t}\)。</p>
+
+<h3>简化损失 \(L_\text{simple}\)</h3>
+<p>论文把权重 \(\lambda_t\) 直接扔掉，\(t\) 均匀采样：</p>
+<div class="dv-box">
+  <span class="dv-box-title">训练目标（论文式 (14)）</span>
+  \begin{equation}\label{eq:simple}
+  L_\text{simple}(\theta)=\E_{t\sim\mathcal U\{1,\dots,T\},\ \bx_0,\ \beps}\left[\left\|\beps-\beps_\theta\!\left(\sqrt{\ab_t}\,\bx_0+\sqrt{1-\ab_t}\,\beps,\ t\right)\right\|^2\right].
+  \end{equation}
+</div>
+
+<ul>
+  <li>\(t=1\) 的项对应 \(L_0\)：把离散解码器的积分近似为高斯密度乘以 bin 宽，并忽略 \(\sigma_1^2\) 和边界效应。</li>
+  <li>\(L_T\) 是常数，直接不管。</li>
+  <li><b>为什么去掉权重反而更好</b>：取 \(\sigma_t^2=\beta_t\) 时 \(\lambda_t=\beta_t/\big(2\alpha_t(1-\ab_t)\big)\)，在 \(t\) 小时很大（见图 2 第四格，\(t=1\) 附近约是平均值的 50 倍）。小 \(t\) 时噪声很少，去噪很容易；\(L_\text{simple}\) 相对降低了这些项的权重，让网络把容量用在噪声大、更难的步骤上，样本质量更好。代价是似然变差：CIFAR-10 上用 \(L_\text{simple}\) 得 FID 3.17、NLL ≤ 3.75 bits/dim；用真正的变分界 \(L\) 得 NLL ≤ 3.70，但 FID 只有 13.51。</li>
+</ul>
+
+<details class="dv-proof">
+  <summary>补充：用 SNR 写变分界的权重（Kingma et al. 2021）</summary>
+  <p>若取 \(\sigma_t^2=\tilde\beta_t\) 并在 \(\bx_0\) 空间参数化 \(\bmu_\theta=\tilde\bmu_t(\bx_t,\hat\bx_\theta(\bx_t,t))\)，则 \(\tilde\bmu_t-\bmu_\theta=\dfrac{\sqrt{\ab_{t-1}}\beta_t}{1-\ab_t}(\bx_0-\hat\bx_\theta)\)，权重为</p>
+  \[
+  \frac{\ab_{t-1}\beta_t^2}{2\tilde\beta_t(1-\ab_t)^2}
+  =\frac{\ab_{t-1}\beta_t}{2(1-\ab_{t-1})(1-\ab_t)}
+  =\frac12\left(\SNR(t-1)-\SNR(t)\right),
+  \]
+  <p>最后一步用到 \(\SNR(t-1)-\SNR(t)=\dfrac{\ab_{t-1}(1-\ab_t)-\ab_t(1-\ab_{t-1})}{(1-\ab_{t-1})(1-\ab_t)}=\dfrac{\ab_{t-1}-\ab_t}{(1-\ab_{t-1})(1-\ab_t)}\) 和 \(\ab_{t-1}-\ab_t=\ab_{t-1}\beta_t\)。所以</p>
+  \[
+  L_{t-1}=\tfrac12\left(\SNR(t-1)-\SNR(t)\right)\E\left\|\bx_0-\hat\bx_\theta(\bx_t,t)\right\|^2 .
+  \]
+  <p>变分界只通过 SNR 的差依赖调度，这是 VDM 证明“连续时间下变分界与调度形状无关、只与两端 SNR 有关”的出发点。</p>
+</details>
+
+<!-- ===================================================================== -->
+<h2 id="decoder"><span class="dv-num">09</span>\(L_0\)：离散解码器</h2>
+
+<p>图像像素是 \(\{0,\dots,255\}\) 的整数，缩放到 \([-1,1]\) 后相邻取值间隔 \(2/255\)。为了让 \(L\) 是离散数据上合法的负对数似然（可以换算成 bits/dim），最后一步用独立的离散化高斯解码器：</p>
+\begin{equation}\label{eq:decoder}
+p_\theta(\bx_0\mid\bx_1)=\prod_{i=1}^{d}\int_{\delta_-(x_0^i)}^{\delta_+(x_0^i)}\N\!\left(x;\ \mu_\theta^i(\bx_1,1),\ \sigma_1^2\right)dx,
+\end{equation}
+\[
+\delta_+(x)=\begin{cases}\infty & x=1\\ x+\frac{1}{255} & x\lt1\end{cases},\qquad
+\delta_-(x)=\begin{cases}-\infty & x=-1\\ x-\frac{1}{255} & x\gt-1\end{cases}.
+\]
+<p>即每个像素取以该值为中心、宽 \(2/255\) 的区间概率，两端的区间延伸到无穷。采样的最后一步直接输出 \(\bmu_\theta(\bx_1,1)\)，不再加噪声。</p>
+
+<!-- ===================================================================== -->
+<h2 id="score"><span class="dv-num">10</span>与分数匹配 / Langevin 的联系</h2>
+
+<h3>预测噪声 = 估计分数</h3>
+<p>对 \eqref{eq:marginal} 的条件分布求关于 \(\bx_t\) 的梯度：</p>
+\begin{equation}\label{eq:cond-score}
+\nabla_{\bx_t}\log q(\bx_t\mid\bx_0)=-\frac{\bx_t-\sqrt{\ab_t}\,\bx_0}{1-\ab_t}=-\frac{\beps}{\sqrt{1-\ab_t}}.
+\end{equation}
+<p>定义 \(\mathbf s_\theta(\bx_t,t):=-\beps_\theta(\bx_t,t)/\sqrt{1-\ab_t}\)，则</p>
+\[
+\left\|\beps-\beps_\theta\right\|^2=(1-\ab_t)\left\|\mathbf s_\theta(\bx_t,t)-\nabla_{\bx_t}\log q(\bx_t\mid\bx_0)\right\|^2,
+\]
+<p>即 \(L_\text{simple}\) 是在各噪声级别上、以 \(1-\ab_t\) 加权的<b>去噪分数匹配</b>（Vincent 2011；Song &amp; Ermon 2019 的 NCSN 用的正是 \(\sigma^2\) 权重）。</p>
+
+<details class="dv-proof" open>
+  <summary>推导：为什么回归条件分数就能学到边缘分数</summary>
+  <p>记 \(q_t(\bx_t)=\int q(\bx_0)q(\bx_t\mid\bx_0)d\bx_0\)。展开平方，只有交叉项与 \(\theta\) 和目标都有关：</p>
+  \[
+  \begin{aligned}
+  \E_{q(\bx_0)q(\bx_t\mid\bx_0)}\!\left[\mathbf s_\theta^\top\nabla_{\bx_t}\log q(\bx_t\mid\bx_0)\right]
+  &=\int\!\!\int q(\bx_0)\,\mathbf s_\theta(\bx_t)^\top\nabla_{\bx_t}q(\bx_t\mid\bx_0)\,d\bx_0\,d\bx_t\\
+  &=\int\mathbf s_\theta(\bx_t)^\top\nabla_{\bx_t}q_t(\bx_t)\,d\bx_t
+  =\E_{q_t}\!\left[\mathbf s_\theta^\top\nabla_{\bx_t}\log q_t(\bx_t)\right].
+  \end{aligned}
+  \]
+  <p>因此</p>
+  \[
+  \E_{q(\bx_0,\bx_t)}\left\|\mathbf s_\theta-\nabla\log q(\bx_t\mid\bx_0)\right\|^2=\E_{q_t}\left\|\mathbf s_\theta-\nabla\log q_t(\bx_t)\right\|^2+\text{const},
+  \]
+  <p>两者最优解相同。最优噪声预测器是</p>
+  \begin{equation}\label{eq:opt-eps}
+  \beps_\theta^*(\bx_t,t)=-\sqrt{1-\ab_t}\,\nabla_{\bx_t}\log q_t(\bx_t)=\E[\beps\mid\bx_t].
+  \end{equation}
+  <p>配合 Tweedie 公式 \(\E[\bx_0\mid\bx_t]=\big(\bx_t+(1-\ab_t)\nabla\log q_t(\bx_t)\big)/\sqrt{\ab_t}\)，正好就是第 08 节的 \(\hat\bx_0\)。</p>
+  <p class="dv-qed">∎</p>
+</details>
+
+<h3>采样 ≈ 带漂移的 Langevin 动力学</h3>
+<p>用 \(\mathbf s_\theta\) 重写采样一步（取 \(\sigma_t^2=\beta_t\)）：</p>
+\[
+\bx_{t-1}=\frac{1}{\sqrt{\alpha_t}}\left(\bx_t+\beta_t\,\mathbf s_\theta(\bx_t,t)\right)+\sqrt{\beta_t}\,\bz.
+\]
+<p>\(\beta_t\) 很小时 \(1/\sqrt{\alpha_t}\approx1+\beta_t/2\)，丢掉 \(O(\beta_t^2)\)：</p>
+\[
+\bx_{t-1}\approx\bx_t+\tfrac12\beta_t\bx_t+\beta_t\,\mathbf s_\theta(\bx_t,t)+\sqrt{\beta_t}\,\bz .
+\]
+<p>与 Langevin 更新 \(\bx\leftarrow\bx+\tfrac{\eta}{2}\nabla\log p(\bx)+\sqrt{\eta}\,\bz\) 对比：沿分数方向走、再注入噪声，另外多一项 \(\tfrac12\beta_t\bx_t\) 把方差保持过程的收缩还回去。这正是 VP-SDE 的反向时间 SDE \(d\bx=\left[-\tfrac12\beta(t)\bx-\beta(t)\nabla\log q_t(\bx)\right]dt+\sqrt{\beta(t)}\,d\bar{\mathbf w}\) 的离散化（Song et al. 2021）。</p>
+
+<figure class="dv-fig tech-card">
+  <div class="dv-controls">
+    <label>t <input type="range" id="ddpm-toy-t" min="0" max="1000" step="1" value="300"> <output id="ddpm-toy-tval">300</output></label>
+    <span>ᾱ_t = <span class="dv-val" id="ddpm-toy-abar">–</span></span>
+    <label><input type="checkbox" id="ddpm-toy-fwd" checked> 前向轨迹</label>
+    <label><input type="checkbox" id="ddpm-toy-rev" checked> 反向采样</label>
+    <button type="button" id="ddpm-toy-resample">重新采样</button>
+  </div>
+  <canvas id="ddpm-toy-canvas" height="320"></canvas>
+  <figcaption><span class="dv-fig-tag">图 4</span> 一维玩具扩散。数据是三个高斯的混合，左边 \(t=0\)，右边 \(t=T\)。背景色是边缘密度 \(q_t(x)\)（每列归一化），由 \eqref{eq:marginal} 解析得到：每个分量变成 \(\N(\sqrt{\ab_t}\mu_k,\ \ab_t s_k^2+1-\ab_t)\)。<b>灰线</b>是前向加噪轨迹；<b>紫线</b>是从 \(\N(0,1)\) 出发的反向采样轨迹，用的是 \eqref{eq:opt-eps} 的理想 \(\beps^*\)（混合高斯的精确分数，相当于训练完美的网络）和 \(\sigma_t^2=\beta_t\)。右侧：选定 \(t\) 时 \(q_t(x)\)（曲线）与 600 条反向样本的直方图，两者在每个 \(t\) 都吻合，\(t=0\) 时三个峰按 0.30 / 0.45 / 0.25 的比例被恢复。</figcaption>
+</figure>
+
+<!-- ===================================================================== -->
+<h2 id="algo"><span class="dv-num">11</span>训练与采样算法</h2>
+
+<div class="dv-algos">
+  <div class="dv-algo tech-card">
+    <span class="dv-algo-title">Algorithm 1 · Training</span>
+    <ol>
+      <li><b>repeat</b></li>
+      <li class="dv-indent">\(\bx_0\sim q(\bx_0)\)</li>
+      <li class="dv-indent">\(t\sim\mathcal U(\{1,\dots,T\})\)</li>
+      <li class="dv-indent">\(\beps\sim\N(\mathbf 0,\I)\)</li>
+      <li class="dv-indent">对 \(\nabla_\theta\left\|\beps-\beps_\theta(\sqrt{\ab_t}\bx_0+\sqrt{1-\ab_t}\beps,\ t)\right\|^2\) 做一步梯度下降</li>
+      <li><b>until</b> 收敛</li>
+    </ol>
+  </div>
+  <div class="dv-algo tech-card">
+    <span class="dv-algo-title">Algorithm 2 · Sampling</span>
+    <ol>
+      <li>\(\bx_T\sim\N(\mathbf 0,\I)\)</li>
+      <li><b>for</b> \(t=T,\dots,1\) <b>do</b></li>
+      <li class="dv-indent">\(t\gt1\) 时 \(\bz\sim\N(\mathbf 0,\I)\)，否则 \(\bz=\mathbf 0\)</li>
+      <li class="dv-indent">\(\bx_{t-1}=\dfrac{1}{\sqrt{\alpha_t}}\left(\bx_t-\dfrac{1-\alpha_t}{\sqrt{1-\ab_t}}\beps_\theta(\bx_t,t)\right)+\sigma_t\bz\)</li>
+      <li><b>end for</b></li>
+      <li><b>return</b> \(\bx_0\)</li>
+    </ol>
+  </div>
+</div>
+
+<p>对应的最小 PyTorch 实现（只示意结构，网络 <code>eps_model</code> 是任意以 \(t\) 为条件的 U-Net）：</p>
+
+<pre><code>T = 1000
+betas = torch.linspace(1e-4, 0.02, T)          # beta_1 .. beta_T
+alphas = 1 - betas
+abar = torch.cumprod(alphas, dim=0)            # abar_1 .. abar_T
+
+def loss_fn(eps_model, x0):
+    t = torch.randint(0, T, (x0.shape[0],))    # index i  <->  t = i + 1
+    eps = torch.randn_like(x0)
+    a = abar[t].view(-1, 1, 1, 1)
+    xt = a.sqrt() * x0 + (1 - a).sqrt() * eps
+    return F.mse_loss(eps_model(xt, t), eps)    # L_simple
+
+@torch.no_grad()
+def sample(eps_model, shape):
+    x = torch.randn(shape)
+    for i in reversed(range(T)):
+        t = torch.full((shape[0],), i)
+        eps = eps_model(x, t)
+        mean = (x - betas[i] / (1 - abar[i]).sqrt() * eps) / alphas[i].sqrt()
+        x = mean + betas[i].sqrt() * torch.randn_like(x) if i &gt; 0 else mean
+    return x</code></pre>
+
+<p>论文的网络与结果要点：基于 PixelCNN++ 的 U-Net，加 group normalization，在 16×16 分辨率加自注意力；时间步 \(t\) 用 Transformer 的正弦位置编码输入每个残差块；参数在所有 \(t\) 之间共享。CIFAR-10 无条件生成 IS 9.46、FID 3.17。</p>
+
+<!-- ===================================================================== -->
+<h2 id="cheatsheet"><span class="dv-num">12</span>速查表</h2>
+
+<div class="dv-table-wrap">
+<table class="dv-table">
+  <tr><th>对象</th><th>公式</th></tr>
+  <tr><td>单步前向</td><td>\(q(\bx_t\mid\bx_{t-1})=\N(\sqrt{\alpha_t}\,\bx_{t-1},\ \beta_t\I)\)</td></tr>
+  <tr><td>闭式边缘</td><td>\(\bx_t=\sqrt{\ab_t}\,\bx_0+\sqrt{1-\ab_t}\,\beps\)</td></tr>
+  <tr><td>后验方差</td><td>\(\tilde\beta_t=\dfrac{1-\ab_{t-1}}{1-\ab_t}\beta_t\)</td></tr>
+  <tr><td>后验均值（\(\bx_0\) 形式）</td><td>\(\tilde\bmu_t=\dfrac{\sqrt{\ab_{t-1}}\beta_t}{1-\ab_t}\bx_0+\dfrac{\sqrt{\alpha_t}(1-\ab_{t-1})}{1-\ab_t}\bx_t\)</td></tr>
+  <tr><td>后验均值（\(\beps\) 形式）</td><td>\(\tilde\bmu_t=\dfrac{1}{\sqrt{\alpha_t}}\left(\bx_t-\dfrac{\beta_t}{\sqrt{1-\ab_t}}\beps\right)\)</td></tr>
+  <tr><td>变分界</td><td>\(L=L_T+\sum_{t=2}^{T}L_{t-1}+L_0\)，\(L_{t-1}=\KL(q(\bx_{t-1}\mid\bx_t,\bx_0)\,\|\,p_\theta(\bx_{t-1}\mid\bx_t))\)</td></tr>
+  <tr><td>\(L_{t-1}\) 的 ε 形式</td><td>\(\dfrac{\beta_t^2}{2\sigma_t^2\alpha_t(1-\ab_t)}\E\|\beps-\beps_\theta(\bx_t,t)\|^2+C\)</td></tr>
+  <tr><td>简化损失</td><td>\(L_\text{simple}=\E_{t,\bx_0,\beps}\|\beps-\beps_\theta(\bx_t,t)\|^2\)</td></tr>
+  <tr><td>\(\bx_0\) 估计</td><td>\(\hat\bx_0=(\bx_t-\sqrt{1-\ab_t}\,\beps_\theta)/\sqrt{\ab_t}\)</td></tr>
+  <tr><td>分数</td><td>\(\nabla\log q_t(\bx_t)\approx-\beps_\theta(\bx_t,t)/\sqrt{1-\ab_t}\)</td></tr>
+  <tr><td>采样一步</td><td>\(\bx_{t-1}=\dfrac{1}{\sqrt{\alpha_t}}\left(\bx_t-\dfrac{\beta_t}{\sqrt{1-\ab_t}}\beps_\theta\right)+\sigma_t\bz,\ \ \sigma_t^2\in\{\beta_t,\tilde\beta_t\}\)</td></tr>
+  <tr><td>SNR 形式</td><td>\(\sigma_t^2=\tilde\beta_t\) 时 \(L_{t-1}=\tfrac12(\SNR(t-1)-\SNR(t))\,\E\|\bx_0-\hat\bx_\theta\|^2\)</td></tr>
+</table>
+</div>
+
+<h3>参考文献</h3>
+<ol class="dv-refs">
+  <li>J. Ho, A. Jain, P. Abbeel. <a href="https://arxiv.org/abs/2006.11239">Denoising Diffusion Probabilistic Models</a>. NeurIPS 2020.</li>
+  <li>J. Sohl-Dickstein, E. Weiss, N. Maheswaranathan, S. Ganguli. <a href="https://arxiv.org/abs/1503.03585">Deep Unsupervised Learning using Nonequilibrium Thermodynamics</a>. ICML 2015.</li>
+  <li>P. Vincent. A Connection Between Score Matching and Denoising Autoencoders. Neural Computation, 2011.</li>
+  <li>Y. Song, S. Ermon. <a href="https://arxiv.org/abs/1907.05600">Generative Modeling by Estimating Gradients of the Data Distribution</a>. NeurIPS 2019.</li>
+  <li>Y. Song et al. <a href="https://arxiv.org/abs/2011.13456">Score-Based Generative Modeling through Stochastic Differential Equations</a>. ICLR 2021.</li>
+  <li>A. Nichol, P. Dhariwal. <a href="https://arxiv.org/abs/2102.09672">Improved Denoising Diffusion Probabilistic Models</a>. ICML 2021.</li>
+  <li>D. Kingma, T. Salimans, B. Poole, J. Ho. <a href="https://arxiv.org/abs/2107.00630">Variational Diffusion Models</a>. NeurIPS 2021.</li>
+</ol>
+
+</article>
+</div>
+
+<script defer src="{{ '/assets/js/derivation-ddpm.js' | relative_url | bust_file_cache }}"></script>

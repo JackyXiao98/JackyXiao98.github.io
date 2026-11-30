@@ -204,6 +204,18 @@ pagination:
   </a>
 </div>
 
+<h3 class="kv-group"><span class="kv-group-num">06</span> 公式推导 <span class="kv-group-en">Derivations</span></h3>
+<div class="kv-entries">
+  <a class="kv-entry tech-card" href="{{ '/blog/derivations/ddpm/' | relative_url }}">
+    <span class="kv-entry-icon"><i class="ti ti-math-function" aria-hidden="true"></i></span>
+    <span class="kv-entry-text">
+      <strong>DDPM</strong>
+      <span>前向加噪、后验、变分下界与 ε 预测的完整推导</span>
+    </span>
+    <i class="ti ti-arrow-right" aria-hidden="true"></i>
+  </a>
+</div>
+
 {% assign featured_posts = site.posts | where: "featured", "true" %}
 {% if featured_posts.size > 0 %}
 <br>
